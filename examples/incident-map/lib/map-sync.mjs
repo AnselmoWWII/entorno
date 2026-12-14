@@ -1,0 +1,545 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+export const DEFAULT_TIMESTAMP_TOLERANCE_SECONDS = 300;
+
+function readHeader(headers, name) {
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers ?? {})) {
+    if (key.toLowerCase() === target) {
+      if (Array.isArray(value)) return value[0] ?? '';
+      return typeof value === 'string' ? value : '';
+    }
+  }
+  return '';
+}
+
+export function verifyWebhookSignature(
+  rawBody,
+  headers,
+  signingSecret,
+  nowMs = Date.now(),
+  toleranceSeconds = DEFAULT_TIMESTAMP_TOLERANCE_SECONDS,
+) {
+  if (!signingSecret || typeof signingSecret !== 'string') {
+    return { ok: false, reason: 'missing_secret' };
+  }
+  const ts = readHeader(headers, 'x-wm-timestamp').trim();
+  const deliveryId = readHeader(headers, 'x-wm-delivery-id').trim();
+  const sig = readHeader(headers, 'x-wm-signature').trim();
+  if (!ts || !deliveryId) {
+    return { ok: false, reason: 'missing_headers' };
+  }
+  const tsNum = Number(ts);
+  if (!Number.isFinite(tsNum) || Math.abs(nowMs / 1000 - tsNum) > toleranceSeconds) {
+    return { ok: false, reason: 'timestamp_out_of_window' };
+  }
+  const match = /^sha256=([0-9a-f]{64})$/.exec(sig);
+  if (!match) {
+    return { ok: false, reason: 'malformed_signature' };
+  }
+  const expected = createHmac('sha256', signingSecret)
+    .update(`${ts}.${deliveryId}.${rawBody}`)
+    .digest();
+  const actual = Buffer.from(match[1], 'hex');
+  if (!timingSafeEqual(actual, expected)) {
+    return { ok: false, reason: 'signature_mismatch' };
+  }
+  return { ok: true, deliveryId, timestampSeconds: tsNum };
+}
+
+export function describeCoverageBanner(coverage, upstreamUnavailable, totalIncidents) {
+  if (upstreamUnavailable || coverage?.state === 'outage') {
+    return {
+      kind: 'unavailable',
+      label: 'Data unavailable',
+      detail: coverage?.detail || 'Incident store or expected upstream sources are unavailable. Do not treat an empty map as a quiet area.',
+    };
+  }
+  if (coverage?.state === 'stale') {
+    return {
+      kind: 'stale',
+      label: 'Stale coverage',
+      detail: coverage?.detail || 'One or more sources exceeded their freshness budget.',
+    };
+  }
+  if (coverage?.state === 'partial') {
+    return {
+      kind: 'degraded',
+      label: 'Degraded coverage',
+      detail: coverage?.detail || `Partial source degradation in ${(coverage?.degradedCountries ?? []).join(', ') || 'requested scope'}.`,
+    };
+  }
+  if (coverage?.state === 'unsupported') {
+    return {
+      kind: 'unsupported',
+      label: 'Unsupported area',
+      detail: coverage?.detail || 'Requested countries are outside active public safety incident coverage.',
+    };
+  }
+  if (totalIncidents === 0) {
+    return {
+      kind: 'quiet',
+      label: 'Quiet (verified healthy)',
+      detail: 'Expected sources are healthy and no incidents match the active filters.',
+    };
+  }
+  return {
+    kind: 'healthy',
+    label: 'Healthy coverage',
+    detail: `${coverage?.healthySourceCount ?? 0}/${coverage?.expectedSourceCount ?? 0} expected sources healthy.`,
+  };
+}
+
+function buildAttribution(incident) {
+  return (incident.sources ?? []).map((src) => ({
+    source: src.source,
+    publisherFamily: src.publisherFamily,
+    authority: src.authority,
+    url: src.originalUrl,
+    publishedAt: src.publishedAt,
+  }));
+}
+
+function formatUncertaintyLabel(precision, uncertaintyRadiusKm, areaName = '') {
+  const radius = Number.isFinite(uncertaintyRadiusKm) && uncertaintyRadiusKm > 0
+    ? ` (+/- ${uncertaintyRadiusKm} km)`
+    : '';
+  if (precision === 'point') return `exact pin${radius}`;
+  if (precision === 'locality') return `locality pin${radius}`;
+  if (precision === 'region') return `approximate region${radius}`;
+  if (precision === 'multi_area') return areaName ? `multi-area (${areaName})${radius}` : `multi-area${radius}`;
+  return 'unlocated';
+}
+
+export function toGeoJsonAndUnlocated(incidents) {
+  const features = [];
+  const unlocated = [];
+
+  for (const incident of incidents) {
+    const loc = incident.location;
+    const baseProps = {
+      id: incident.id,
+      revision: incident.revision,
+      title: incident.title,
+      summary: incident.summary,
+      incidentClass: incident.incidentClass,
+      severity: incident.severity,
+      confidence: incident.confidence,
+      lifecycle: incident.lifecycle,
+      occurredAt: incident.timestamps?.occurredAt ?? 0,
+      updatedAt: incident.timestamps?.updatedAt ?? 0,
+      attribution: buildAttribution(incident),
+    };
+
+    if (!loc || loc.precision === 'unknown' || loc.renderMode === 'suppress_pin') {
+      unlocated.push({
+        ...baseProps,
+        countryCode: loc?.countryCode || '',
+        locationLabel: loc?.label || 'Unknown location',
+        precision: loc?.precision || 'unknown',
+        renderMode: loc?.renderMode || 'suppress_pin',
+        reason: loc?.precision === 'unknown' ? 'unknown_location' : 'suppress_pin',
+      });
+      continue;
+    }
+
+    if (loc.precision === 'multi_area') {
+      const areasWithCoords = (loc.areas ?? []).filter((area) => area.hasCoordinates);
+      if (areasWithCoords.length === 0) {
+        unlocated.push({
+          ...baseProps,
+          countryCode: loc.countryCode || '',
+          locationLabel: loc.label || 'Multi-area without coordinates',
+          precision: 'multi_area',
+          renderMode: loc.renderMode,
+          reason: 'no_coordinates',
+        });
+        continue;
+      }
+      areasWithCoords.forEach((area, index) => {
+        features.push({
+          type: 'Feature',
+          id: `${incident.id}#area-${index}`,
+          geometry: {
+            type: 'Point',
+            coordinates: [area.longitude, area.latitude],
+          },
+          properties: {
+            ...baseProps,
+            countryCode: area.countryCode || loc.countryCode,
+            locationLabel: area.name || loc.label,
+            precision: 'multi_area',
+            renderMode: loc.renderMode,
+            approximate: true,
+            uncertaintyRadiusKm: area.uncertaintyRadiusKm ?? 0,
+            uncertaintyLabel: formatUncertaintyLabel('multi_area', area.uncertaintyRadiusKm, area.name),
+          },
+        });
+      });
+      continue;
+    }
+
+    if (!loc.hasCoordinates) {
+      unlocated.push({
+        ...baseProps,
+        countryCode: loc.countryCode || '',
+        locationLabel: loc.label || 'Unlocated',
+        precision: loc.precision,
+        renderMode: loc.renderMode,
+        reason: 'no_coordinates',
+      });
+      continue;
+    }
+
+    features.push({
+      type: 'Feature',
+      id: incident.id,
+      geometry: {
+        type: 'Point',
+        coordinates: [loc.longitude, loc.latitude],
+      },
+      properties: {
+        ...baseProps,
+        countryCode: loc.countryCode,
+        locationLabel: loc.label,
+        precision: loc.precision,
+        renderMode: loc.renderMode,
+        approximate: Boolean(loc.approximate),
+        uncertaintyRadiusKm: loc.uncertaintyRadiusKm ?? 0,
+        uncertaintyLabel: formatUncertaintyLabel(loc.precision, loc.uncertaintyRadiusKm),
+      },
+    });
+  }
+
+  return {
+    geojson: {
+      type: 'FeatureCollection',
+      features,
+    },
+    unlocated,
+  };
+}
+
+function isCursorOrCheckpointError(err) {
+  const violations = Array.isArray(err?.violations)
+    ? err.violations.map((v) => v?.description ?? '').join(' ')
+    : '';
+  const msg = `${err?.code ?? ''} ${err?.message ?? err ?? ''} ${violations}`;
+  return /CURSOR_EXPIRED|CURSOR_MALFORMED|CURSOR_FILTER_MISMATCH|CURSOR_ACCESS_MISMATCH|HTTP 400/i.test(msg);
+}
+
+const DEFAULT_BACKFILL_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_SEEN_IDS = 5_000;
+const SEVERITY_RANK = Object.freeze({
+  unknown: 0,
+  low: 1,
+  medium: 2,
+  high: 3,
+  critical: 4,
+});
+
+function recordBoundedId(set, id) {
+  if (set.size >= MAX_SEEN_IDS) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(id);
+}
+
+export class IncidentMapStore {
+  constructor() {
+    this.incidents = new Map();
+    this.highestRevisionById = new Map();
+    this.checkpoint = '';
+    this.lastWebhookRecoveryCheckpoint = '';
+    this.windowFromMs = 0;
+    this.needsBackfill = false;
+    this.windowTimeField = 'occurred_at';
+    this.queryMinSeverityRank = 0;
+    this.queryStatuses = null;
+    this.queryCountries = null;
+    this.backfillQueue = null;
+    this.coverage = null;
+    this.upstreamUnavailable = false;
+    this.seenDeliveryIds = new Set();
+    this.seenEventIds = new Set();
+    this.syncMode = 'idle';
+    this.stats = {
+      backfills: 0,
+      pagesFetched: 0,
+      webhooksAccepted: 0,
+      webhooksDuplicate: 0,
+      webhooksRejected: 0,
+      reconciliations: 0,
+      expiredCheckpointRecoveries: 0,
+    };
+  }
+
+  isWithinWindow(incident) {
+    if (this.windowFromMs <= 0) return true;
+    const ts = this.windowTimeField === 'updated_at'
+      ? (incident.timestamps?.updatedAt ?? 0)
+      : (incident.timestamps?.occurredAt || incident.timestamps?.firstSeenAt || incident.timestamps?.updatedAt || 0);
+    return ts >= this.windowFromMs;
+  }
+
+  matchesActiveQuery(incident) {
+    if (!this.isWithinWindow(incident)) return false;
+    if (this.queryMinSeverityRank > 0 && (SEVERITY_RANK[incident.severity] ?? 0) < this.queryMinSeverityRank) {
+      return false;
+    }
+    if (this.queryStatuses && incident.lifecycle && !this.queryStatuses.has(incident.lifecycle)) {
+      return false;
+    }
+    if (this.queryCountries) {
+      const codes = [
+        ...(incident.location?.countryCode ? [incident.location.countryCode] : []),
+        ...(Array.isArray(incident.location?.countryCodes) ? incident.location.countryCodes : []),
+      ];
+      if (codes.length > 0 && !codes.some((c) => this.queryCountries.has(String(c).toUpperCase()))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  upsertIncident(incident, authoritative = false) {
+    const highest = this.highestRevisionById.get(incident.id) ?? 0;
+    if (incident.revision < highest || (!authoritative && incident.revision === highest && !this.incidents.has(incident.id))) {
+      return false;
+    }
+    this.highestRevisionById.set(incident.id, incident.revision);
+    if (!this.matchesActiveQuery(incident)) {
+      this.incidents.delete(incident.id);
+      return false;
+    }
+    this.incidents.set(incident.id, incident);
+    return true;
+  }
+
+  removeIncident(incidentId, revision = 0) {
+    const highest = this.highestRevisionById.get(incidentId) ?? 0;
+    if (revision > 0 && revision < highest) {
+      return false;
+    }
+    if (revision > highest || !this.highestRevisionById.has(incidentId)) {
+      this.highestRevisionById.set(incidentId, revision);
+    }
+    return this.incidents.delete(incidentId);
+  }
+
+  async backfill(fetchListIncidents, query, nowMs = Date.now()) {
+    const nextMap = new Map();
+    const nextRevisions = new Map();
+    let cursor = '';
+    let latestCheckpoint = '';
+    let latestCoverage = null;
+    let upstreamUnavailable = false;
+    let attempts = 0;
+    const windowTimeField = query?.timeField === 'updated_at' ? 'updated_at' : 'occurred_at';
+    const windowFromMs = typeof query?.from === 'number' && query.from > 0
+      ? query.from
+      : Math.max(0, (query?.to || nowMs) - DEFAULT_BACKFILL_WINDOW_MS);
+
+    this.needsBackfill = true;
+    const queuedDuringBackfill = [];
+    this.backfillQueue = queuedDuringBackfill;
+    try {
+      while (attempts < 2) {
+        attempts += 1;
+        nextMap.clear();
+        nextRevisions.clear();
+        latestCheckpoint = '';
+        cursor = '';
+        try {
+          while (true) {
+            const page = await fetchListIncidents({ ...query, ...(cursor ? { cursor } : {}) });
+            this.stats.pagesFetched += 1;
+            latestCoverage = page.coverage ?? null;
+            upstreamUnavailable = Boolean(page.upstreamUnavailable);
+            if (upstreamUnavailable || (page.hasMore && !page.nextCursor)) {
+              this.coverage = latestCoverage;
+              this.upstreamUnavailable = true;
+              this.syncMode = 'backfill_unavailable';
+              return this.getPublicState();
+            }
+            if (page.syncCheckpoint) {
+              latestCheckpoint = page.syncCheckpoint;
+            }
+            for (const inc of page.incidents ?? []) {
+              const existing = nextMap.get(inc.id);
+              if (!existing || inc.revision >= existing.revision) {
+                nextMap.set(inc.id, inc);
+                nextRevisions.set(inc.id, inc.revision);
+              }
+            }
+            if (!page.hasMore || !page.nextCursor) {
+              break;
+            }
+            cursor = page.nextCursor;
+          }
+          break;
+        } catch (err) {
+          if (cursor && isCursorOrCheckpointError(err) && attempts < 2) {
+            this.stats.expiredCheckpointRecoveries += 1;
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      // Preserve prior removal revisions across a full refresh so delayed
+      // deliveries cannot restore pins absent from the authoritative result.
+      for (const [id, revision] of this.highestRevisionById) {
+        if (!nextMap.has(id)) nextRevisions.set(id, revision);
+      }
+      this.needsBackfill = false;
+      this.incidents = nextMap;
+      this.highestRevisionById = nextRevisions;
+      this.checkpoint = latestCheckpoint;
+      this.windowFromMs = windowFromMs;
+      this.windowTimeField = windowTimeField;
+      this.queryMinSeverityRank = query?.minSeverity ? (SEVERITY_RANK[query.minSeverity] ?? 0) : 0;
+      this.queryStatuses = Array.isArray(query?.statuses) && query.statuses.length > 0
+        ? new Set(query.statuses)
+        : null;
+      this.queryCountries = Array.isArray(query?.countries) && query.countries.length > 0
+        ? new Set(query.countries.map((c) => String(c).toUpperCase()))
+        : null;
+      this.coverage = latestCoverage;
+      this.upstreamUnavailable = upstreamUnavailable;
+      for (const payload of queuedDuringBackfill) {
+        if (payload.changeKind === 'upsert' && payload.incident) {
+          this.upsertIncident(payload.incident);
+        } else {
+          this.removeIncident(payload.incidentId, payload.revision ?? 0);
+        }
+      }
+      this.syncMode = 'backfilled';
+      this.stats.backfills += 1;
+      return this.getPublicState();
+    } finally {
+      this.backfillQueue = null;
+    }
+  }
+
+  applyWebhook(rawBody, headers, signingSecret, nowMs = Date.now()) {
+    const verified = verifyWebhookSignature(rawBody, headers, signingSecret, nowMs);
+    if (!verified.ok) {
+      this.stats.webhooksRejected += 1;
+      return { ok: false, status: 401, reason: verified.reason };
+    }
+
+    let envelope;
+    try {
+      envelope = JSON.parse(rawBody);
+    } catch {
+      this.stats.webhooksRejected += 1;
+      return { ok: false, status: 400, reason: 'invalid_json' };
+    }
+
+    const payload = envelope?.payload;
+    if (!payload || typeof payload.incidentId !== 'string' || typeof payload.eventId !== 'string') {
+      this.stats.webhooksRejected += 1;
+      return { ok: false, status: 400, reason: 'invalid_payload' };
+    }
+
+    if (this.seenDeliveryIds.has(verified.deliveryId) || this.seenEventIds.has(payload.eventId)) {
+      this.stats.webhooksDuplicate += 1;
+      return { ok: true, status: 200, duplicate: true };
+    }
+
+    recordBoundedId(this.seenDeliveryIds, verified.deliveryId);
+    recordBoundedId(this.seenEventIds, payload.eventId);
+    this.stats.webhooksAccepted += 1;
+
+    if (payload.recovery?.checkpoint) {
+      this.lastWebhookRecoveryCheckpoint = payload.recovery.checkpoint;
+      if (!this.checkpoint) {
+        this.checkpoint = payload.recovery.checkpoint;
+      }
+    }
+
+    if (this.backfillQueue) {
+      this.backfillQueue.push(payload);
+    }
+
+    if (payload.changeKind === 'upsert' && payload.incident) {
+      this.upsertIncident(payload.incident);
+    } else {
+      this.removeIncident(payload.incidentId, payload.revision ?? 0);
+    }
+    this.syncMode = 'webhook_live';
+    return { ok: true, status: 200, duplicate: false };
+  }
+
+  async reconcile(fetchListIncidentChanges, fetchListIncidents, query, nowMs = Date.now()) {
+    if (this.needsBackfill || !this.checkpoint) {
+      return this.backfill(fetchListIncidents, query, nowMs);
+    }
+
+    if (!query?.from && !query?.to) {
+      this.windowFromMs = Math.max(0, nowMs - DEFAULT_BACKFILL_WINDOW_MS);
+      for (const [id, incident] of this.incidents) {
+        if (!this.isWithinWindow(incident)) this.incidents.delete(id);
+      }
+    }
+    let currentCheckpoint = this.checkpoint;
+    try {
+      while (true) {
+        const page = await fetchListIncidentChanges({ ...query, checkpoint: currentCheckpoint });
+        this.coverage = page.coverage ?? this.coverage;
+        this.upstreamUnavailable = Boolean(page.upstreamUnavailable);
+        if (page.upstreamUnavailable) {
+          this.syncMode = 'reconciled';
+          return this.getPublicState();
+        }
+        for (const change of page.changes ?? []) {
+          if (change.changeType === 'upsert' && change.incident) {
+            this.upsertIncident(change.incident, true);
+          } else {
+            this.removeIncident(change.incidentId, change.revision ?? 0);
+          }
+        }
+        if (page.nextCheckpoint) {
+          currentCheckpoint = page.nextCheckpoint;
+        }
+        if (page.caughtUp && !page.hasMore) {
+          break;
+        }
+      }
+      this.checkpoint = currentCheckpoint;
+      this.syncMode = 'reconciled';
+      this.stats.reconciliations += 1;
+      return this.getPublicState();
+    } catch (err) {
+      if (isCursorOrCheckpointError(err)) {
+        this.stats.expiredCheckpointRecoveries += 1;
+        const state = await this.backfill(fetchListIncidents, query, nowMs);
+        if (this.needsBackfill) return state;
+        this.syncMode = 'fallback_full_backfill';
+        return { ...state, syncMode: this.syncMode };
+      }
+      throw err;
+    }
+  }
+
+  getPublicState() {
+    const sortedIncidents = [...this.incidents.values()].sort((a, b) => a.id.localeCompare(b.id));
+    const { geojson, unlocated } = toGeoJsonAndUnlocated(sortedIncidents);
+    const status = describeCoverageBanner(this.coverage, this.upstreamUnavailable, sortedIncidents.length);
+    return {
+      geojson,
+      unlocated,
+      pinCount: geojson.features.length,
+      unlocatedCount: unlocated.length,
+      totalIncidents: sortedIncidents.length,
+      status,
+      coverage: this.coverage,
+      upstreamUnavailable: this.upstreamUnavailable,
+      checkpointPresent: Boolean(this.checkpoint),
+      syncMode: this.syncMode,
+      stats: { ...this.stats },
+    };
+  }
+}
